@@ -20,7 +20,29 @@ fi
 
 mkdir -p "${BUILD_DIR}"
 
-CFLAGS="$(pkg-config --cflags libdpdk) -I${SRC_DIR} -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter"
+git_repo() {
+    (cd "${SCRIPT_DIR}" && git "$@")
+}
+
+if git_repo rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    GIT_COMMIT="$(git_repo rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+    GIT_DESCRIBE="$(git_repo describe --tags --always --dirty 2>/dev/null || echo "unknown")"
+    if [ -n "$(git_repo status --porcelain 2>/dev/null)" ]; then
+        GIT_DIRTY="dirty"
+    else
+        GIT_DIRTY="clean"
+    fi
+else
+    echo "WARNING: not inside a Git repository, falling back version fields to unknown" >&2
+    GIT_COMMIT="unknown"
+    GIT_DESCRIBE="unknown"
+    GIT_DIRTY="unknown"
+fi
+BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "unknown")"
+
+echo "Version metadata: describe=${GIT_DESCRIBE} commit=${GIT_COMMIT} dirty=${GIT_DIRTY} build_time=${BUILD_TIME}"
+
+CFLAGS="$(pkg-config --cflags libdpdk) -I${SRC_DIR} -O3 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter"
 
 # Embed targeted drivers in whole-archive so constructors are retained
 DRIVERS="-Wl,--whole-archive \
@@ -69,7 +91,20 @@ ${SRC_DIR}/route.c"
 TARGET="${BUILD_DIR}/dpdk-nat64"
 
 echo "Compiling..."
-gcc $CFLAGS $SRCS $LDFLAGS -o "${TARGET}"
+gcc $CFLAGS \
+    -DNAT64_GIT_COMMIT="\"${GIT_COMMIT}\"" \
+    -DNAT64_GIT_DESCRIBE="\"${GIT_DESCRIBE}\"" \
+    -DNAT64_BUILD_TIME="\"${BUILD_TIME}\"" \
+    -DNAT64_GIT_DIRTY="\"${GIT_DIRTY}\"" \
+    $SRCS $LDFLAGS -o "${TARGET}"
+
+echo "Verifying binary --version output..."
+VER_OUT="$("${TARGET}" --version)"
+echo "${VER_OUT}"
+if ! echo "${VER_OUT}" | grep -q "commit: ${GIT_COMMIT}" || ! echo "${VER_OUT}" | grep -q "build_time: ${BUILD_TIME}"; then
+    echo "ERROR: --version verification failed!" >&2
+    exit 1
+fi
 
 echo "Build complete: ${TARGET}"
 ls -lh "${TARGET}"

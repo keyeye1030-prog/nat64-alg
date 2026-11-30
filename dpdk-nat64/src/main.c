@@ -29,6 +29,25 @@
 #define DEFAULT_RX_DESC 8192
 #define DEFAULT_TX_DESC 8192
 
+#ifndef NAT64_GIT_COMMIT
+#define NAT64_GIT_COMMIT "unknown"
+#endif
+#ifndef NAT64_GIT_DESCRIBE
+#define NAT64_GIT_DESCRIBE "unknown"
+#endif
+#ifndef NAT64_BUILD_TIME
+#define NAT64_BUILD_TIME "unknown"
+#endif
+#ifndef NAT64_GIT_DIRTY
+#define NAT64_GIT_DIRTY "unknown"
+#endif
+
+static void print_version(void)
+{
+    printf("dpdk-nat64 version %s\ncommit: %s\ndirty: %s\nbuild_time: %s\n",
+           NAT64_GIT_DESCRIBE, NAT64_GIT_COMMIT, NAT64_GIT_DIRTY, NAT64_BUILD_TIME);
+}
+
 static uint8_t rss_key[] = {
     0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2,
     0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0,
@@ -166,6 +185,7 @@ static int parse_app_args(int argc, char **argv, struct app_args *args)
         {"metrics-bind", required_argument, 0, 3},
         {"metrics-port", required_argument, 0, 4},
         {"disable-metrics", no_argument, 0, 5},
+        {"version", no_argument, 0, 'v'},
         {0, 0, 0, 0}
     };
     int opt;
@@ -175,7 +195,7 @@ static int parse_app_args(int argc, char **argv, struct app_args *args)
     args->metrics_port = 9104;
     args->metrics_enabled = true;
 
-    while ((opt = getopt_long(argc, argv, "c:", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:v", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c':
             args->config_path = optarg;
@@ -211,6 +231,9 @@ static int parse_app_args(int argc, char **argv, struct app_args *args)
         case 5:
             args->metrics_enabled = false;
             break;
+        case 'v':
+            print_version();
+            exit(0);
         default:
             return -EINVAL;
         }
@@ -400,11 +423,21 @@ int main(int argc, char **argv)
     uint64_t port_v6_tx_offloads = 0;
     uint64_t port_v4_tx_offloads = 0;
 
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) {
+            break;
+        }
+        if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
+            print_version();
+            return 0;
+        }
+    }
+
     rc = parse_app_args(argc, argv, &app);
     if (rc < 0) {
         fprintf(stderr,
                 "usage: %s --config <path> [--v4-next-hop-mac <mac>] [--v6-next-hop-mac <mac>] "
-                "[--metrics-bind <ip>] [--metrics-port <port>] [--disable-metrics]\n",
+                "[--metrics-bind <ip>] [--metrics-port <port>] [--disable-metrics] [--version|-v]\n",
                 argv[0]);
         return 1;
     }
@@ -499,6 +532,8 @@ int main(int argc, char **argv)
     }
 
     rte_log(RTE_LOG_INFO, RTE_LOGTYPE_USER1, "NAT64 started with %u service(s)\n", cfg.service_count);
+    rte_log(RTE_LOG_INFO, RTE_LOGTYPE_USER1, "dpdk-nat64 version %s (commit=%s dirty=%s build_time=%s)\n",
+            NAT64_GIT_DESCRIBE, NAT64_GIT_COMMIT, NAT64_GIT_DIRTY, NAT64_BUILD_TIME);
     rte_log(RTE_LOG_INFO, RTE_LOGTYPE_USER1, "Built for DPDK runtime %s (supported series: 23.11.x)\n",
             rte_version());
     if (queue_count == 1) {

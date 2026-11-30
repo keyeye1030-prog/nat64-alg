@@ -124,7 +124,8 @@ static bool write_pcap_packet(FILE *fp, const struct nat64_capture_state *state,
     uint64_t delta_us;
     uint64_t wall_us;
 
-    delta_us = state->tsc_hz == 0 ? 0 : ((slot->tsc - state->base_tsc) * 1000000ULL) / state->tsc_hz;
+    delta_us = (state->tsc_hz == 0 || slot->tsc <= state->base_tsc) ? 0 :
+               ((slot->tsc - state->base_tsc) * 1000000ULL) / state->tsc_hz;
     wall_us = state->base_unix_us + delta_us;
     hdr.ts_sec = (uint32_t) (wall_us / 1000000ULL);
     hdr.ts_usec = (uint32_t) (wall_us % 1000000ULL);
@@ -203,7 +204,7 @@ int nat64_capture_init(struct nat64_capture_state *state, const char *name_prefi
 
     snprintf(free_name, sizeof(free_name), "%s_free_%u", name_prefix, (unsigned) getpid());
     snprintf(ready_name, sizeof(ready_name), "%s_ready_%u", name_prefix, (unsigned) getpid());
-    state->free_ring = rte_ring_create(free_name, NAT64_CAPTURE_RING_COUNT, rte_socket_id(), RING_F_SC_DEQ);
+    state->free_ring = rte_ring_create(free_name, NAT64_CAPTURE_RING_COUNT, rte_socket_id(), 0);
     state->ready_ring = rte_ring_create(ready_name, NAT64_CAPTURE_RING_COUNT, rte_socket_id(), RING_F_SC_DEQ);
     if (state->free_ring == NULL || state->ready_ring == NULL) {
         nat64_capture_cleanup(state);

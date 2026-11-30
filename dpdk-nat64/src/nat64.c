@@ -124,6 +124,16 @@ struct ipv6_frag_hdr {
     rte_be32_t id;
 } __attribute__((packed));
 
+static inline bool tsc_elapsed_gt(uint64_t now_tsc, uint64_t past_tsc, uint64_t threshold_tsc)
+{
+    return now_tsc > past_tsc && (now_tsc - past_tsc) > threshold_tsc;
+}
+
+static inline bool tsc_elapsed_ge(uint64_t now_tsc, uint64_t past_tsc, uint64_t threshold_tsc)
+{
+    return now_tsc >= past_tsc && (now_tsc - past_tsc) >= threshold_tsc;
+}
+
 static void emit_single(struct nat64_ctx *ctx, struct rte_mbuf *m, uint16_t tx_port, uint16_t queue_id);
 static int laddr_index(const struct nat64_ctx *ctx, struct in_addr ip);
 static void format_mac(const struct rte_ether_addr *mac, char *buf, size_t len);
@@ -788,8 +798,9 @@ static void audit_log_session(struct nat64_ctx *ctx, const char *event, const st
         inet_ntop(AF_INET, &s->rs_v4, rs_v4, sizeof(rs_v4)) == NULL) {
         return;
     }
-    if (now_tsc > s->last_seen_tsc && ctx->tsc_hz != 0) {
-        age_sec = (now_tsc - s->last_seen_tsc) / ctx->tsc_hz;
+    uint64_t last_seen = __atomic_load_n(&s->last_seen_tsc, __ATOMIC_RELAXED);
+    if (now_tsc > last_seen && ctx->tsc_hz != 0) {
+        age_sec = (now_tsc - last_seen) / ctx->tsc_hz;
     }
 
     len = snprintf(line, sizeof(line),
@@ -1586,11 +1597,14 @@ static void neighbor4_update(struct nat64_ctx *ctx, struct in_addr ip, const str
     rte_spinlock_lock(&ctx->neigh4_locks[shard]);
     for (uint32_t i = 0; i < NAT64_MAX_NEIGHBORS / NAT64_NEIGHBOR_SHARDS; i++) {
         struct nat64_neighbor4 *n = &ctx->neighbors4[neighbor_slot(shard, hash, i)];
-        if (!n->in_use || n->ip.s_addr == ip.s_addr) {
-            n->in_use = true;
+        bool in_use = __atomic_load_n(&n->in_use, __ATOMIC_RELAXED);
+        if (!in_use || n->ip.s_addr == ip.s_addr) {
             n->ip = ip;
             rte_ether_addr_copy(mac, &n->mac);
-            n->last_seen_tsc = now;
+            __atomic_store_n(&n->last_seen_tsc, now, __ATOMIC_RELAXED);
+            if (!in_use) {
+                __atomic_store_n(&n->in_use, true, __ATOMIC_RELEASE);
+            }
             break;
         }
     }
@@ -1633,7 +1647,7 @@ static bool neighbor4_cache_lookup(struct nat64_ctx *ctx, uint16_t queue_id, str
     if (!cache->valid || cache->ip.s_addr != ip.s_addr) {
         return false;
     }
-    if (ctx->neighbor_timeout_tsc != 0 && now - cache->last_seen_tsc > ctx->neighbor_timeout_tsc) {
+    if (ctx->neighbor_timeout_tsc != 0 && tsc_elapsed_gt(now, cache->last_seen_tsc, ctx->neighbor_timeout_tsc)) {
         cache->valid = false;
         return false;
     }
@@ -1654,7 +1668,7 @@ static bool neighbor6_cache_lookup(struct nat64_ctx *ctx, uint16_t queue_id, con
     if (!cache->valid || memcmp(&cache->ip, ip, sizeof(*ip)) != 0) {
         return false;
     }
-    if (ctx->neighbor_timeout_tsc != 0 && now - cache->last_seen_tsc > ctx->neighbor_timeout_tsc) {
+    if (ctx->neighbor_timeout_tsc != 0 && tsc_elapsed_gt(now, cache->last_seen_tsc, ctx->neighbor_timeout_tsc)) {
         cache->valid = false;
         return false;
     }
@@ -1677,9 +1691,9 @@ static bool neighbor4_lookup(struct nat64_ctx *ctx, uint16_t queue_id, struct in
     rte_spinlock_lock(&ctx->neigh4_locks[shard]);
     for (uint32_t i = 0; i < NAT64_MAX_NEIGHBORS / NAT64_NEIGHBOR_SHARDS; i++) {
         struct nat64_neighbor4 *n = &ctx->neighbors4[neighbor_slot(shard, hash, i)];
-        if (n->in_use && n->ip.s_addr == ip.s_addr) {
+        if (__atomic_load_n(&n->in_use, __ATOMIC_ACQUIRE) && n->ip.s_addr == ip.s_addr) {
             rte_ether_addr_copy(&n->mac, mac);
-            n->last_seen_tsc = now;
+            __atomic_store_n(&n->last_seen_tsc, now, __ATOMIC_RELAXED);
             found = true;
             break;
         }
@@ -1704,11 +1718,14 @@ static void neighbor6_update(struct nat64_ctx *ctx, const struct in6_addr *ip, c
     rte_spinlock_lock(&ctx->neigh6_locks[shard]);
     for (uint32_t i = 0; i < NAT64_MAX_NEIGHBORS / NAT64_NEIGHBOR_SHARDS; i++) {
         struct nat64_neighbor6 *n = &ctx->neighbors6[neighbor_slot(shard, hash, i)];
-        if (!n->in_use || memcmp(&n->ip, ip, sizeof(*ip)) == 0) {
-            n->in_use = true;
+        bool in_use = __atomic_load_n(&n->in_use, __ATOMIC_RELAXED);
+        if (!in_use || memcmp(&n->ip, ip, sizeof(*ip)) == 0) {
             n->ip = *ip;
             rte_ether_addr_copy(mac, &n->mac);
-            n->last_seen_tsc = now;
+            __atomic_store_n(&n->last_seen_tsc, now, __ATOMIC_RELAXED);
+            if (!in_use) {
+                __atomic_store_n(&n->in_use, true, __ATOMIC_RELEASE);
+            }
             break;
         }
     }
@@ -1729,9 +1746,9 @@ static bool neighbor6_lookup(struct nat64_ctx *ctx, uint16_t queue_id, const str
     rte_spinlock_lock(&ctx->neigh6_locks[shard]);
     for (uint32_t i = 0; i < NAT64_MAX_NEIGHBORS / NAT64_NEIGHBOR_SHARDS; i++) {
         struct nat64_neighbor6 *n = &ctx->neighbors6[neighbor_slot(shard, hash, i)];
-        if (n->in_use && memcmp(&n->ip, ip, sizeof(*ip)) == 0) {
+        if (__atomic_load_n(&n->in_use, __ATOMIC_ACQUIRE) && memcmp(&n->ip, ip, sizeof(*ip)) == 0) {
             rte_ether_addr_copy(&n->mac, mac);
-            n->last_seen_tsc = now;
+            __atomic_store_n(&n->last_seen_tsc, now, __ATOMIC_RELAXED);
             found = true;
             break;
         }
@@ -1818,7 +1835,7 @@ static struct nat64_session *session_v6_cache_lookup(struct nat64_ctx *ctx, uint
         return NULL;
     }
     s = &ctx->sessions[entry->index];
-    if (!s->in_use || s->generation != entry->generation ||
+    if (!__atomic_load_n(&s->in_use, __ATOMIC_ACQUIRE) || s->generation != entry->generation ||
         s->proto != proto || s->service_index != service_index ||
         s->client_port != cport || s->service_port != sport ||
         memcmp(&s->client_v6, client, sizeof(*client)) != 0 ||
@@ -1826,7 +1843,7 @@ static struct nat64_session *session_v6_cache_lookup(struct nat64_ctx *ctx, uint
         entry->valid = false;
         return NULL;
     }
-    s->last_seen_tsc = rte_rdtsc();
+    __atomic_store_n(&s->last_seen_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
     return s;
 }
 
@@ -1845,13 +1862,13 @@ static struct nat64_session *session_v4_cache_lookup(struct nat64_ctx *ctx, uint
         return NULL;
     }
     s = &ctx->sessions[entry->index];
-    if (!s->in_use || s->generation != entry->generation ||
+    if (!__atomic_load_n(&s->in_use, __ATOMIC_ACQUIRE) || s->generation != entry->generation ||
         s->proto != proto || s->rs_port != rs_port || s->local_port != local_port ||
         s->rs_v4.s_addr != rs.s_addr || s->local_v4.s_addr != local.s_addr) {
         entry->valid = false;
         return NULL;
     }
-    s->last_seen_tsc = rte_rdtsc();
+    __atomic_store_n(&s->last_seen_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
     return s;
 }
 
@@ -1872,13 +1889,14 @@ static struct nat64_session *find_session_v6(struct nat64_ctx *ctx, const struct
     rte_spinlock_lock(&ctx->session_locks[shard]);
     for (uint32_t i = 0; i < NAT64_SESSIONS_PER_SHARD; i++) {
         struct nat64_session *s = &ctx->sessions[session_slot(shard, hash, i)];
-        if (s->in_use &&
+        if (__atomic_load_n(&s->in_use, __ATOMIC_RELAXED) &&
             s->proto == proto &&
             s->service_index == service_index &&
             s->client_port == cport &&
             s->service_port == sport &&
             memcmp(&s->client_v6, client, sizeof(*client)) == 0 &&
             memcmp(&s->service_v6, service, sizeof(*service)) == 0) {
+            __atomic_store_n(&s->last_seen_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
             result = s;
             if (queue_id < NAT64_MAX_WORKERS) {
                 session_cache_store(ctx->session_v6_cache[queue_id], hash, session_index(ctx, s), s->generation);
@@ -1987,8 +2005,10 @@ static bool static_bib_tuple_duplicated(const struct nat64_config *cfg, uint32_t
 }
 
 static bool select_local_v4_for_v6(struct nat64_ctx *ctx, const struct nat64_service_config *service,
-                                   const struct nat64_static_bib_config *bib, uint8_t proto,
-                                   uint16_t client_port, struct in_addr *local_out)
+                                   const struct nat64_static_bib_config *bib,
+                                   const struct in6_addr *client, uint8_t proto,
+                                   uint16_t client_port, uint64_t used_laddr_mask,
+                                   struct in_addr *local_out)
 {
     uint32_t start;
 
@@ -2001,10 +2021,14 @@ static bool select_local_v4_for_v6(struct nat64_ctx *ctx, const struct nat64_ser
         return false;
     }
 
-    start = __atomic_fetch_add(&ctx->rr_laddr, 1, __ATOMIC_RELAXED);
+    start = hash_ip6(client);
     for (uint32_t i = 0; i < service->laddr_count; i++) {
-        struct in_addr candidate = service->laddr[(start + i) % service->laddr_count].prefix.addr;
+        uint32_t idx = (start + i) % service->laddr_count;
+        struct in_addr candidate = service->laddr[idx].prefix.addr;
 
+        if (idx < 64 && (used_laddr_mask & (1ULL << idx)) != 0) {
+            continue;
+        }
         if (!static_bib_tuple_reserved(ctx, candidate, client_port, proto)) {
             *local_out = candidate;
             return true;
@@ -2038,21 +2062,20 @@ static struct nat64_session *find_or_create_session_v6(struct nat64_ctx *ctx, co
     struct in_addr rs_v4;
     struct in_addr local_v4;
     const struct nat64_static_bib_config *bib;
+    struct nat64_session *free_sess = NULL;
+    uint64_t used_laddr_mask = 0;
 
     if (existing != NULL) {
         shard = session_shard(proto, cport);
         rte_spinlock_lock(&ctx->session_locks[shard]);
-        existing->last_seen_tsc = rte_rdtsc();
+        __atomic_store_n(&existing->last_seen_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
         rte_ether_addr_copy(reply_mac, &existing->v6_reply_dmac);
         rte_spinlock_unlock(&ctx->session_locks[shard]);
         return existing;
     }
 
-    if (!select_rs_v4_for_v6(ctx, nat64_service, service, &rs_v4)) {
-        return NULL;
-    }
     bib = static_bib_for_v6(nat64_service, client, cport, proto);
-    if (!select_local_v4_for_v6(ctx, nat64_service, bib, proto, cport, &local_v4)) {
+    if (!select_rs_v4_for_v6(ctx, nat64_service, service, &rs_v4)) {
         return NULL;
     }
     if (!subscriber_limit_allow_new_session(ctx, client, rte_rdtsc())) {
@@ -2063,47 +2086,83 @@ static struct nat64_session *find_or_create_session_v6(struct nat64_ctx *ctx, co
     hash = hash_session_v6(client, service, cport, sport, proto);
     rte_spinlock_lock(&ctx->session_locks[shard]);
     for (uint32_t i = 0; i < NAT64_SESSIONS_PER_SHARD; i++) {
-        struct nat64_session *s = &ctx->sessions[session_slot(shard, hash, i)];
-        if (s->in_use) {
+        struct nat64_session *cand = &ctx->sessions[session_slot(shard, hash, i)];
+        if (!__atomic_load_n(&cand->in_use, __ATOMIC_RELAXED)) {
+            if (free_sess == NULL) {
+                free_sess = cand;
+            }
             continue;
         }
-
-        memset(s, 0, sizeof(*s));
-        s->in_use = true;
-        s->subscriber_counted = true;
-        s->proto = proto;
-        s->generation = __atomic_add_fetch(&ctx->session_generation, 1, __ATOMIC_RELAXED);
-        if (s->generation == 0) {
-            s->generation = __atomic_add_fetch(&ctx->session_generation, 1, __ATOMIC_RELAXED);
+        if (cand->proto == proto &&
+            cand->service_index == service_index &&
+            cand->client_port == cport &&
+            cand->service_port == sport &&
+            memcmp(&cand->client_v6, client, sizeof(*client)) == 0 &&
+            memcmp(&cand->service_v6, service, sizeof(*service)) == 0) {
+            __atomic_store_n(&cand->last_seen_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
+            rte_ether_addr_copy(reply_mac, &cand->v6_reply_dmac);
+            if (queue_id < NAT64_MAX_WORKERS) {
+                session_cache_store(ctx->session_v6_cache[queue_id], hash,
+                                    session_index(ctx, cand), cand->generation);
+            }
+            rte_spinlock_unlock(&ctx->session_locks[shard]);
+            subscriber_limit_release_session(ctx, client, rte_rdtsc());
+            return cand;
         }
-        s->client_v6 = *client;
-        s->service_v6 = *service;
-        s->service_index = service_index;
-        s->client_port = cport;
-        s->service_port = sport;
-        s->rs_v4 = rs_v4;
-        s->local_v4 = local_v4;
-        s->local_port = cport;
-        s->rs_port = sport;
-        rte_ether_addr_copy(reply_mac, &s->v6_reply_dmac);
-        s->created_unix = (uint64_t) time(NULL);
-        s->last_seen_tsc = rte_rdtsc();
-        if (queue_id < NAT64_MAX_WORKERS) {
-            uint32_t idx = session_index(ctx, s);
-
-            session_cache_store(ctx->session_v6_cache[queue_id], hash, idx, s->generation);
-            session_cache_store(ctx->session_v4_cache[queue_id],
-                                hash_session_v4(s->rs_v4, s->local_v4, s->rs_port, s->local_port, s->proto),
-                                idx, s->generation);
+        if (bib == NULL &&
+            cand->proto == proto &&
+            cand->local_port == cport &&
+            cand->rs_port == sport &&
+            cand->rs_v4.s_addr == rs_v4.s_addr) {
+            for (uint32_t k = 0; k < nat64_service->laddr_count && k < 64; k++) {
+                if (nat64_service->laddr[k].prefix.addr.s_addr == cand->local_v4.s_addr) {
+                    used_laddr_mask |= (1ULL << k);
+                    break;
+                }
+            }
         }
+    }
+
+    if (free_sess == NULL ||
+        !select_local_v4_for_v6(ctx, nat64_service, bib, client, proto, cport, used_laddr_mask, &local_v4)) {
         rte_spinlock_unlock(&ctx->session_locks[shard]);
-        stats_note_session_created(ctx);
-        audit_log_session(ctx, "create", s, s->last_seen_tsc);
-        return s;
+        subscriber_limit_release_session(ctx, client, rte_rdtsc());
+        return NULL;
+    }
+
+    memset(free_sess, 0, sizeof(*free_sess));
+    free_sess->subscriber_counted = true;
+    free_sess->proto = proto;
+    free_sess->generation = __atomic_add_fetch(&ctx->session_generation, 1, __ATOMIC_RELAXED);
+    if (free_sess->generation == 0) {
+        free_sess->generation = __atomic_add_fetch(&ctx->session_generation, 1, __ATOMIC_RELAXED);
+    }
+    free_sess->client_v6 = *client;
+    free_sess->service_v6 = *service;
+    free_sess->service_index = service_index;
+    free_sess->client_port = cport;
+    free_sess->service_port = sport;
+    free_sess->rs_v4 = rs_v4;
+    free_sess->local_v4 = local_v4;
+    free_sess->local_port = cport;
+    free_sess->rs_port = sport;
+    rte_ether_addr_copy(reply_mac, &free_sess->v6_reply_dmac);
+    free_sess->created_unix = (uint64_t) time(NULL);
+    free_sess->last_seen_tsc = rte_rdtsc();
+    __atomic_store_n(&free_sess->in_use, true, __ATOMIC_RELEASE);
+    if (queue_id < NAT64_MAX_WORKERS) {
+        uint32_t idx = session_index(ctx, free_sess);
+
+        session_cache_store(ctx->session_v6_cache[queue_id], hash, idx, free_sess->generation);
+        session_cache_store(ctx->session_v4_cache[queue_id],
+                            hash_session_v4(free_sess->rs_v4, free_sess->local_v4,
+                                            free_sess->rs_port, free_sess->local_port, free_sess->proto),
+                            idx, free_sess->generation);
     }
     rte_spinlock_unlock(&ctx->session_locks[shard]);
-    subscriber_limit_release_session(ctx, client, rte_rdtsc());
-    return NULL;
+    stats_note_session_created(ctx);
+    audit_log_session(ctx, "create", free_sess, free_sess->last_seen_tsc);
+    return free_sess;
 }
 
 static struct nat64_session *find_session_v4(struct nat64_ctx *ctx, struct in_addr rs, struct in_addr local,
@@ -2122,13 +2181,13 @@ static struct nat64_session *find_session_v4(struct nat64_ctx *ctx, struct in_ad
     rte_spinlock_lock(&ctx->session_locks[shard]);
     for (uint32_t i = 0; i < NAT64_SESSIONS_PER_SHARD; i++) {
         struct nat64_session *s = &ctx->sessions[session_slot(shard, hash, i)];
-        if (s->in_use &&
+        if (__atomic_load_n(&s->in_use, __ATOMIC_RELAXED) &&
             s->proto == proto &&
             s->rs_port == rs_port &&
             s->local_port == local_port &&
             s->rs_v4.s_addr == rs.s_addr &&
             s->local_v4.s_addr == local.s_addr) {
-            s->last_seen_tsc = rte_rdtsc();
+            __atomic_store_n(&s->last_seen_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
             result = s;
             if (queue_id < NAT64_MAX_WORKERS) {
                 session_cache_store(ctx->session_v4_cache[queue_id], hash, session_index(ctx, s), s->generation);
@@ -2169,12 +2228,11 @@ static struct nat64_session *find_or_create_static_session_v4(struct nat64_ctx *
     for (uint32_t i = 0; i < NAT64_SESSIONS_PER_SHARD; i++) {
         struct nat64_session *s = &ctx->sessions[session_slot(shard, hash, i)];
 
-        if (s->in_use) {
+        if (__atomic_load_n(&s->in_use, __ATOMIC_RELAXED)) {
             continue;
         }
 
         memset(s, 0, sizeof(*s));
-        s->in_use = true;
         s->subscriber_counted = true;
         s->proto = proto;
         s->generation = __atomic_add_fetch(&ctx->session_generation, 1, __ATOMIC_RELAXED);
@@ -2192,6 +2250,7 @@ static struct nat64_session *find_or_create_static_session_v4(struct nat64_ctx *
         s->rs_port = rs_port;
         s->created_unix = (uint64_t) time(NULL);
         s->last_seen_tsc = rte_rdtsc();
+        __atomic_store_n(&s->in_use, true, __ATOMIC_RELEASE);
         if (queue_id < NAT64_MAX_WORKERS) {
             uint32_t idx = session_index(ctx, s);
 
@@ -2221,13 +2280,13 @@ static struct nat64_session *find_session_v4_outbound(struct nat64_ctx *ctx, str
     for (uint32_t i = 0; i < NAT64_SESSIONS_PER_SHARD; i++) {
         struct nat64_session *s = &ctx->sessions[session_shard_base(shard) + i];
 
-        if (s->in_use &&
+        if (__atomic_load_n(&s->in_use, __ATOMIC_RELAXED) &&
             s->proto == proto &&
             s->local_port == local_port &&
             s->rs_port == rs_port &&
             s->local_v4.s_addr == local.s_addr &&
             s->rs_v4.s_addr == rs.s_addr) {
-            s->last_seen_tsc = rte_rdtsc();
+            __atomic_store_n(&s->last_seen_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
             result = s;
             break;
         }
@@ -2247,13 +2306,13 @@ static struct nat64_session *find_session_v6_translated(struct nat64_ctx *ctx, c
     for (uint32_t i = 0; i < NAT64_SESSIONS_PER_SHARD; i++) {
         struct nat64_session *s = &ctx->sessions[session_shard_base(shard) + i];
 
-        if (s->in_use &&
+        if (__atomic_load_n(&s->in_use, __ATOMIC_RELAXED) &&
             s->proto == proto &&
             s->service_port == service_port &&
             s->client_port == client_port &&
             memcmp(&s->service_v6, service, sizeof(*service)) == 0 &&
             memcmp(&s->client_v6, client, sizeof(*client)) == 0) {
-            s->last_seen_tsc = rte_rdtsc();
+            __atomic_store_n(&s->last_seen_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
             result = s;
             break;
         }
@@ -2267,13 +2326,13 @@ static uint16_t extract_ports(uint8_t proto, void *l4, uint16_t l4_len, uint16_t
 {
     *session_proto = proto;
 
-    if (proto == IPPROTO_TCP) {
+    if (proto == IPPROTO_TCP && l4_len >= sizeof(struct rte_tcp_hdr)) {
         struct rte_tcp_hdr *tcp = l4;
         *src = rte_be_to_cpu_16(tcp->src_port);
         *dst = rte_be_to_cpu_16(tcp->dst_port);
         return (uint16_t) sizeof(*tcp);
     }
-    if (proto == IPPROTO_UDP) {
+    if (proto == IPPROTO_UDP && l4_len >= sizeof(struct rte_udp_hdr)) {
         struct rte_udp_hdr *udp = l4;
         *src = rte_be_to_cpu_16(udp->src_port);
         *dst = rte_be_to_cpu_16(udp->dst_port);
@@ -4628,7 +4687,7 @@ static void ping6_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_t now_ts
 
     if (!resolved &&
         (ctx->ping6.last_l2_probe_tsc == 0 ||
-         now_tsc - ctx->ping6.last_l2_probe_tsc >= ctx->tsc_hz * NAT64_NEXTHOP_L2_PROBE_SEC)) {
+         tsc_elapsed_ge(now_tsc, ctx->ping6.last_l2_probe_tsc, ctx->tsc_hz * NAT64_NEXTHOP_L2_PROBE_SEC))) {
         send_ns = true;
         ctx->ping6.last_l2_probe_tsc = now_tsc;
         ctx->ping6.l2_probes_sent++;
@@ -4636,7 +4695,7 @@ static void ping6_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_t now_ts
 
     if (resolved && ctx->ping6.sent < ctx->ping6.count &&
         (ctx->ping6.last_send_tsc == 0 ||
-         now_tsc - ctx->ping6.last_send_tsc >= ctx->tsc_hz * NAT64_PING6_SEND_INTERVAL_SEC)) {
+         tsc_elapsed_ge(now_tsc, ctx->ping6.last_send_tsc, ctx->tsc_hz * NAT64_PING6_SEND_INTERVAL_SEC))) {
         seq = ctx->ping6.next_seq++;
         ctx->ping6.sent++;
         ctx->ping6.last_send_tsc = now_tsc;
@@ -4645,7 +4704,7 @@ static void ping6_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_t now_ts
 
     if (ctx->ping6.sent >= ctx->ping6.count && !send_echo &&
         ctx->ping6.last_send_tsc != 0 &&
-        now_tsc - ctx->ping6.last_send_tsc >= ctx->tsc_hz * NAT64_PING6_REPLY_WAIT_SEC) {
+        tsc_elapsed_ge(now_tsc, ctx->ping6.last_send_tsc, ctx->tsc_hz * NAT64_PING6_REPLY_WAIT_SEC)) {
         ctx->ping6.done = true;
         ctx->ping6.finished_unix = now_unix_sec();
         if (ctx->ping6.received == 0) {
@@ -5080,7 +5139,82 @@ static bool packet_exceeds_tx_mtu(struct nat64_ctx *ctx, struct rte_mbuf *m, uin
 {
     uint16_t mtu = tx_port_mtu(ctx, tx_port);
 
+    if (mbuf_is_linear(m) && rte_pktmbuf_pkt_len(m) >= sizeof(struct rte_ether_hdr)) {
+        const struct rte_ether_hdr *eth = rte_pktmbuf_mtod(m, const struct rte_ether_hdr *);
+        uint16_t ether_type = rte_be_to_cpu_16(eth->ether_type);
+
+        if (ether_type == RTE_ETHER_TYPE_IPV4 &&
+            rte_pktmbuf_pkt_len(m) >= sizeof(*eth) + sizeof(struct rte_ipv4_hdr)) {
+            const struct rte_ipv4_hdr *ip4 = (const struct rte_ipv4_hdr *) (eth + 1);
+
+            return rte_be_to_cpu_16(ip4->total_length) > mtu;
+        }
+        if (ether_type == RTE_ETHER_TYPE_IPV6 &&
+            rte_pktmbuf_pkt_len(m) >= sizeof(*eth) + sizeof(struct rte_ipv6_hdr)) {
+            const struct rte_ipv6_hdr *ip6 = (const struct rte_ipv6_hdr *) (eth + 1);
+
+            return sizeof(*ip6) + (uint32_t) rte_be_to_cpu_16(ip6->payload_len) > mtu;
+        }
+    }
     return rte_pktmbuf_pkt_len(m) > sizeof(struct rte_ether_hdr) + mtu;
+}
+
+static uint16_t nat64_max_tcp_mss(const struct nat64_ctx *ctx)
+{
+    uint16_t v6_mtu = ctx->port_v6_mtu >= 1280 ? ctx->port_v6_mtu : RTE_ETHER_MTU;
+    uint16_t v4_mtu = ctx->port_v4_mtu >= 576 ? ctx->port_v4_mtu : RTE_ETHER_MTU;
+    uint16_t max_v6_mss = (uint16_t) (v6_mtu - sizeof(struct rte_ipv6_hdr) - sizeof(struct rte_tcp_hdr));
+    uint16_t max_v4_mss = (uint16_t) (v4_mtu - sizeof(struct rte_ipv4_hdr) - sizeof(struct rte_tcp_hdr));
+
+    return max_v6_mss < max_v4_mss ? max_v6_mss : max_v4_mss;
+}
+
+static void clamp_tcp_mss(void *l4, uint16_t l4_len, uint16_t max_mss)
+{
+    struct rte_tcp_hdr *tcp = l4;
+    uint8_t doff;
+    uint8_t *opts;
+    uint16_t opts_len;
+    uint16_t i = 0;
+
+    if (l4_len < sizeof(*tcp) || (tcp->tcp_flags & NAT64_TCP_SYN_FLAG) == 0) {
+        return;
+    }
+    doff = (uint8_t) ((tcp->data_off >> 4) * 4);
+    if (doff <= sizeof(*tcp) || doff > l4_len) {
+        return;
+    }
+    opts = (uint8_t *) (tcp + 1);
+    opts_len = (uint16_t) (doff - sizeof(*tcp));
+    while (i < opts_len) {
+        uint8_t kind = opts[i];
+        uint8_t opt_len;
+
+        if (kind == 0) {
+            break;
+        }
+        if (kind == 1) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= opts_len) {
+            break;
+        }
+        opt_len = opts[i + 1];
+        if (opt_len < 2 || i + opt_len > opts_len) {
+            break;
+        }
+        if (kind == 2 && opt_len == 4) {
+            uint16_t cur_mss = (uint16_t) (((uint16_t) opts[i + 2] << 8) | opts[i + 3]);
+
+            if (cur_mss > max_mss) {
+                opts[i + 2] = (uint8_t) (max_mss >> 8);
+                opts[i + 3] = (uint8_t) (max_mss & 0xffU);
+            }
+            break;
+        }
+        i = (uint16_t) (i + opt_len);
+    }
 }
 
 static void finalize_ipv4_l4_checksum(struct rte_ipv4_hdr *ip4)
@@ -5404,6 +5538,13 @@ static bool translate_v6_to_v4_inplace(struct nat64_ctx *ctx, struct rte_mbuf *m
     if (rte_pktmbuf_pkt_len(m) < sizeof(*eth) + sizeof(*ip6) + ip6_payload) {
         return false;
     }
+    if (rte_pktmbuf_pkt_len(m) > sizeof(*eth) + sizeof(*ip6) + ip6_payload) {
+        uint16_t pad = (uint16_t) (rte_pktmbuf_pkt_len(m) - (sizeof(*eth) + sizeof(*ip6) + ip6_payload));
+
+        if (rte_pktmbuf_trim(m, pad) != 0) {
+            return false;
+        }
+    }
 
     old_l4 = ip6 + 1;
     if (proto == IPPROTO_ICMPV6) {
@@ -5440,6 +5581,9 @@ static bool translate_v6_to_v4_inplace(struct nat64_ctx *ctx, struct rte_mbuf *m
 
     if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
         set_ports(proto, new_l4, sess->local_port, sess->rs_port);
+        if (proto == IPPROTO_TCP) {
+            clamp_tcp_mss(new_l4, ip6_payload, nat64_max_tcp_mss(ctx));
+        }
     } else if (proto == IPPROTO_ICMPV6) {
         struct rte_icmp_hdr *icmp = new_l4;
 
@@ -5475,11 +5619,24 @@ static bool translate_v4_to_v6_inplace(struct nat64_ctx *ctx, struct rte_mbuf *m
 
     eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
     ip4 = (struct rte_ipv4_hdr *) (eth + 1);
+    if (((ip4->version_ihl & 0x0f) * 4) != sizeof(*ip4)) {
+        return false;
+    }
     proto = ip4->next_proto_id;
     ttl = ip4->time_to_live;
+    if (rte_be_to_cpu_16(ip4->total_length) < sizeof(*ip4)) {
+        return false;
+    }
     ip4_payload = (uint16_t) (rte_be_to_cpu_16(ip4->total_length) - sizeof(*ip4));
     if (rte_pktmbuf_pkt_len(m) < sizeof(*eth) + sizeof(*ip4) + ip4_payload) {
         return false;
+    }
+    if (rte_pktmbuf_pkt_len(m) > sizeof(*eth) + sizeof(*ip4) + ip4_payload) {
+        uint16_t pad = (uint16_t) (rte_pktmbuf_pkt_len(m) - (sizeof(*eth) + sizeof(*ip4) + ip4_payload));
+
+        if (rte_pktmbuf_trim(m, pad) != 0) {
+            return false;
+        }
     }
 
     if (rte_pktmbuf_append(m, sizeof(struct rte_ipv6_hdr) - sizeof(struct rte_ipv4_hdr)) == NULL) {
@@ -5505,6 +5662,9 @@ static bool translate_v4_to_v6_inplace(struct nat64_ctx *ctx, struct rte_mbuf *m
 
     if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
         set_ports(proto, new_l4, sess->service_port, sess->client_port);
+        if (proto == IPPROTO_TCP) {
+            clamp_tcp_mss(new_l4, ip4_payload, nat64_max_tcp_mss(ctx));
+        }
     } else if (proto == IPPROTO_ICMP) {
         struct rte_icmp_hdr *icmp = new_l4;
         uint8_t new_type;
@@ -5681,6 +5841,9 @@ resolved_v4_next_hop:
         ip6_payload = (uint16_t) (rte_be_to_cpu_16(ip4->total_length) - sizeof(*ip4));
     }
 
+    if (proto == IPPROTO_TCP) {
+        clamp_tcp_mss(ol4, ip6_payload, nat64_max_tcp_mss(ctx));
+    }
     prepare_ipv4_tx_checksums(ctx, out, ip4, ol4, ip6_payload);
 
     out->port = ctx->port_v4;
@@ -5692,8 +5855,10 @@ static struct rte_mbuf *translate_v4_to_v6(struct nat64_ctx *ctx, uint16_t queue
     struct rte_ether_hdr *eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
     struct rte_ipv4_hdr *ip4 = (struct rte_ipv4_hdr *) (eth + 1);
     uint8_t proto = ip4->next_proto_id;
-    uint16_t ip4_payload = (uint16_t) (rte_be_to_cpu_16(ip4->total_length) - sizeof(*ip4));
-    void *l4 = ip4 + 1;
+    uint16_t ihl = (uint16_t) ((ip4->version_ihl & 0x0f) * 4);
+    uint16_t ip4_total_len = rte_be_to_cpu_16(ip4->total_length);
+    uint16_t ip4_payload;
+    void *l4;
     uint16_t src_port;
     uint16_t dst_port;
     uint16_t l4_hdr_len;
@@ -5706,6 +5871,13 @@ static struct rte_mbuf *translate_v4_to_v6(struct nat64_ctx *ctx, uint16_t queue
     uint16_t total_len;
     struct rte_ether_addr dst_mac;
     uint64_t now = rte_rdtsc();
+
+    if (ihl < sizeof(*ip4) || ip4_total_len < ihl ||
+        rte_pktmbuf_pkt_len(m) < sizeof(*eth) + ip4_total_len) {
+        return NULL;
+    }
+    ip4_payload = (uint16_t) (ip4_total_len - ihl);
+    l4 = (uint8_t *) ip4 + ihl;
 
     if (ipv4_is_fragmented(ip4)) {
         stats_note_frag_dropped(ctx);
@@ -5839,6 +6011,9 @@ resolved_v6_next_hop:
         ip4_payload = rte_be_to_cpu_16(ip6->payload_len);
     }
 
+    if (proto == IPPROTO_TCP) {
+        clamp_tcp_mss(ol4, ip4_payload, nat64_max_tcp_mss(ctx));
+    }
     prepare_ipv6_tx_checksums(ctx, out, ip6, ol4, ip4_payload);
 
     out->port = ctx->port_v6;
@@ -6191,19 +6366,24 @@ void nat64_process_burst(struct nat64_ctx *ctx, uint16_t port_id, uint16_t queue
 
 void nat64_age_entries(struct nat64_ctx *ctx, uint64_t now_tsc)
 {
+    (void) now_tsc;
     for (uint32_t shard = 0; shard < NAT64_SESSION_SHARDS; shard++) {
         uint32_t base = session_shard_base(shard);
+        uint64_t shard_now;
 
         rte_spinlock_lock(&ctx->session_locks[shard]);
+        shard_now = rte_rdtsc();
         for (uint32_t i = 0; i < NAT64_SESSIONS_PER_SHARD; i++) {
             struct nat64_session *s = &ctx->sessions[base + i];
 
-            if (s->in_use && now_tsc - s->last_seen_tsc > ctx->session_timeout_tsc) {
-                audit_log_session(ctx, "expire", s, now_tsc);
+            if (__atomic_load_n(&s->in_use, __ATOMIC_RELAXED) &&
+                tsc_elapsed_gt(shard_now, __atomic_load_n(&s->last_seen_tsc, __ATOMIC_RELAXED),
+                               ctx->session_timeout_tsc)) {
+                audit_log_session(ctx, "expire", s, shard_now);
                 if (s->subscriber_counted) {
-                    subscriber_limit_release_session(ctx, &s->client_v6, now_tsc);
+                    subscriber_limit_release_session(ctx, &s->client_v6, shard_now);
                 }
-                s->in_use = false;
+                __atomic_store_n(&s->in_use, false, __ATOMIC_RELEASE);
                 stats_note_session_expired(ctx);
             }
         }
@@ -6212,13 +6392,17 @@ void nat64_age_entries(struct nat64_ctx *ctx, uint64_t now_tsc)
 
     for (uint32_t shard = 0; shard < NAT64_NEIGHBOR_SHARDS; shard++) {
         uint32_t base = neighbor_shard_base(shard);
+        uint64_t shard_now;
 
         rte_spinlock_lock(&ctx->neigh4_locks[shard]);
+        shard_now = rte_rdtsc();
         for (uint32_t i = 0; i < NAT64_MAX_NEIGHBORS / NAT64_NEIGHBOR_SHARDS; i++) {
             struct nat64_neighbor4 *n = &ctx->neighbors4[base + i];
 
-            if (n->in_use && now_tsc - n->last_seen_tsc > ctx->neighbor_timeout_tsc) {
-                n->in_use = false;
+            if (__atomic_load_n(&n->in_use, __ATOMIC_RELAXED) &&
+                tsc_elapsed_gt(shard_now, __atomic_load_n(&n->last_seen_tsc, __ATOMIC_RELAXED),
+                               ctx->neighbor_timeout_tsc)) {
+                __atomic_store_n(&n->in_use, false, __ATOMIC_RELEASE);
             }
         }
         rte_spinlock_unlock(&ctx->neigh4_locks[shard]);
@@ -6226,13 +6410,17 @@ void nat64_age_entries(struct nat64_ctx *ctx, uint64_t now_tsc)
 
     for (uint32_t shard = 0; shard < NAT64_NEIGHBOR_SHARDS; shard++) {
         uint32_t base = neighbor_shard_base(shard);
+        uint64_t shard_now;
 
         rte_spinlock_lock(&ctx->neigh6_locks[shard]);
+        shard_now = rte_rdtsc();
         for (uint32_t i = 0; i < NAT64_MAX_NEIGHBORS / NAT64_NEIGHBOR_SHARDS; i++) {
             struct nat64_neighbor6 *n = &ctx->neighbors6[base + i];
 
-            if (n->in_use && now_tsc - n->last_seen_tsc > ctx->neighbor_timeout_tsc) {
-                n->in_use = false;
+            if (__atomic_load_n(&n->in_use, __ATOMIC_RELAXED) &&
+                tsc_elapsed_gt(shard_now, __atomic_load_n(&n->last_seen_tsc, __ATOMIC_RELAXED),
+                               ctx->neighbor_timeout_tsc)) {
+                __atomic_store_n(&n->in_use, false, __ATOMIC_RELEASE);
             }
         }
         rte_spinlock_unlock(&ctx->neigh6_locks[shard]);
@@ -6240,12 +6428,14 @@ void nat64_age_entries(struct nat64_ctx *ctx, uint64_t now_tsc)
 
     if (ctx->frag_entries != NULL) {
         uint64_t timeout_tsc = ctx->tsc_hz * NAT64_FRAG_TIMEOUT_SEC;
+        uint64_t frag_now;
 
         rte_spinlock_lock(&ctx->frag_lock);
+        frag_now = rte_rdtsc();
         for (uint32_t i = 0; i < ctx->frag_entry_count; i++) {
             struct nat64_frag_entry *entry = &ctx->frag_entries[i];
 
-            if (entry->in_use && now_tsc - entry->last_seen_tsc > timeout_tsc) {
+            if (entry->in_use && tsc_elapsed_gt(frag_now, entry->last_seen_tsc, timeout_tsc)) {
                 memset(entry, 0, sizeof(*entry));
                 stats_note_frag_expired(ctx);
             }
@@ -6265,6 +6455,7 @@ void nat64_periodic(struct nat64_ctx *ctx, uint16_t queue_id, uint64_t now_tsc)
     }
 
     if (ctx->last_link_poll_tsc != 0 &&
+        now_tsc >= ctx->last_link_poll_tsc &&
         now_tsc - ctx->last_link_poll_tsc < ctx->link_poll_tsc) {
         return;
     }
@@ -6328,7 +6519,7 @@ void nat64_periodic(struct nat64_ctx *ctx, uint16_t queue_id, uint64_t now_tsc)
         }
     }
 
-    if (ctx->stats_last_rate_tsc != 0) {
+    if (ctx->stats_last_rate_tsc != 0 && now_tsc > ctx->stats_last_rate_tsc) {
         elapsed_tsc = now_tsc - ctx->stats_last_rate_tsc;
         if (elapsed_tsc > 0) {
             stats_sum_workers(ctx, &totals);
@@ -6412,9 +6603,9 @@ void nat64_periodic(struct nat64_ctx *ctx, uint16_t queue_id, uint64_t now_tsc)
         for (uint32_t i = 0; i < ctx->laddr_state_count; i++) {
             struct nat64_laddr_state *state = &ctx->laddr_state[i];
             bool need_refresh = state->last_announce_tsc == 0 ||
-                                now_tsc - state->last_announce_tsc >= ctx->arp_refresh_tsc;
+                                tsc_elapsed_ge(now_tsc, state->last_announce_tsc, ctx->arp_refresh_tsc);
             bool need_defend = state->conflict_detected &&
-                               now_tsc - state->last_conflict_tsc >= ctx->arp_defend_tsc;
+                               tsc_elapsed_ge(now_tsc, state->last_conflict_tsc, ctx->arp_defend_tsc);
             struct in_addr ip = state->ip;
 
             rte_spinlock_unlock(&ctx->laddr_lock);
@@ -6629,8 +6820,8 @@ uint32_t nat64_dump_subscribers(struct nat64_ctx *ctx, struct nat64_subscriber_s
                 out->allowed_total = entry->allowed_total;
                 out->drop_max_sessions = entry->drop_max_sessions;
                 out->drop_rate_limit = entry->drop_rate_limit;
-                if (now_tsc > entry->last_seen_tsc && ctx->tsc_hz != 0) {
-                    out->age_sec = (now_tsc - entry->last_seen_tsc) / ctx->tsc_hz;
+                if (__atomic_load_n(&entry->last_seen_tsc, __ATOMIC_RELAXED) < now_tsc && ctx->tsc_hz != 0) {
+                    out->age_sec = (now_tsc - __atomic_load_n(&entry->last_seen_tsc, __ATOMIC_RELAXED)) / ctx->tsc_hz;
                 }
                 returned++;
             }
@@ -6700,14 +6891,17 @@ uint32_t nat64_dump_sessions_filtered(struct nat64_ctx *ctx,
 
         rte_spinlock_lock(&ctx->session_locks[shard]);
         for (uint32_t i = 0; i < NAT64_SESSIONS_PER_SHARD; i++) {
-            if (!ctx->sessions[base + i].in_use) {
+            if (!__atomic_load_n(&ctx->sessions[base + i].in_use, __ATOMIC_RELAXED)) {
                 continue;
             }
             if (!session_matches_filter(&ctx->sessions[base + i], filter)) {
                 continue;
             }
             if (matched >= offset && sessions != NULL && returned < max_sessions) {
-                sessions[returned++] = ctx->sessions[base + i];
+                sessions[returned] = ctx->sessions[base + i];
+                sessions[returned].last_seen_tsc = __atomic_load_n(&ctx->sessions[base + i].last_seen_tsc,
+                                                                   __ATOMIC_RELAXED);
+                returned++;
             }
             matched++;
         }
@@ -6839,14 +7033,15 @@ static void nexthop_probe_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
             if (resolved4) {
                 nexthop4_mark_l2_success(ctx, now_tsc);
             } else if (ctx->probe4.last_l2_success_tsc != 0 &&
-                       now_tsc - ctx->probe4.last_l2_success_tsc > ctx->tsc_hz * NAT64_NEXTHOP_L2_STALE_SEC) {
+                       tsc_elapsed_gt(now_tsc, ctx->probe4.last_l2_success_tsc,
+                                      ctx->tsc_hz * NAT64_NEXTHOP_L2_STALE_SEC)) {
                 ctx->probe4.l2_up = false;
                 ctx->probe4.l3_up = false;
             }
 
             if (!resolved4 || ctx->probe4.force_probe ||
                 ctx->probe4.last_l2_probe_tsc == 0 ||
-                now_tsc - ctx->probe4.last_l2_probe_tsc >= ctx->tsc_hz * NAT64_NEXTHOP_L2_PROBE_SEC) {
+                tsc_elapsed_ge(now_tsc, ctx->probe4.last_l2_probe_tsc, ctx->tsc_hz * NAT64_NEXTHOP_L2_PROBE_SEC)) {
                 emit_single(ctx, build_arp_request(ctx, src4, ctx->probe4.target), ctx->port_v4, queue_id);
                 ctx->probe4.last_l2_probe_tsc = now_tsc;
                 ctx->probe4.l2_probes_sent++;
@@ -6854,7 +7049,7 @@ static void nexthop_probe_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
 
             if (resolved4 &&
                 (ctx->probe4.force_probe || ctx->probe4.last_l3_probe_tsc == 0 ||
-                 now_tsc - ctx->probe4.last_l3_probe_tsc >= ctx->tsc_hz * NAT64_NEXTHOP_L3_PROBE_SEC)) {
+                 tsc_elapsed_ge(now_tsc, ctx->probe4.last_l3_probe_tsc, ctx->tsc_hz * NAT64_NEXTHOP_L3_PROBE_SEC))) {
                 ctx->probe4.last_seq_sent = ctx->probe4.next_seq++;
                 emit_single(ctx, build_icmpv4_echo_request(ctx, src4, ctx->probe4.target, &mac,
                                                            ctx->probe4.echo_id, ctx->probe4.last_seq_sent),
@@ -6865,7 +7060,7 @@ static void nexthop_probe_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
             }
 
             if (ctx->probe4.last_l3_success_tsc != 0 &&
-                now_tsc - ctx->probe4.last_l3_success_tsc > ctx->tsc_hz * NAT64_NEXTHOP_L3_STALE_SEC) {
+                tsc_elapsed_gt(now_tsc, ctx->probe4.last_l3_success_tsc, ctx->tsc_hz * NAT64_NEXTHOP_L3_STALE_SEC)) {
                 ctx->probe4.l3_up = false;
             }
         }
@@ -6882,14 +7077,15 @@ static void nexthop_probe_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
             if (resolved6) {
                 nexthop6_mark_l2_success(ctx, now_tsc);
             } else if (ctx->probe6.last_l2_success_tsc != 0 &&
-                       now_tsc - ctx->probe6.last_l2_success_tsc > ctx->tsc_hz * NAT64_NEXTHOP_L2_STALE_SEC) {
+                       tsc_elapsed_gt(now_tsc, ctx->probe6.last_l2_success_tsc,
+                                      ctx->tsc_hz * NAT64_NEXTHOP_L2_STALE_SEC)) {
                 ctx->probe6.l2_up = false;
                 ctx->probe6.l3_up = false;
             }
 
             if (!resolved6 || ctx->probe6.force_probe ||
                 ctx->probe6.last_l2_probe_tsc == 0 ||
-                now_tsc - ctx->probe6.last_l2_probe_tsc >= ctx->tsc_hz * NAT64_NEXTHOP_L2_PROBE_SEC) {
+                tsc_elapsed_ge(now_tsc, ctx->probe6.last_l2_probe_tsc, ctx->tsc_hz * NAT64_NEXTHOP_L2_PROBE_SEC)) {
                 emit_single(ctx, build_nd_solicit(ctx, &ctx->probe6.target), ctx->port_v6, queue_id);
                 ctx->probe6.last_l2_probe_tsc = now_tsc;
                 ctx->probe6.l2_probes_sent++;
@@ -6897,7 +7093,7 @@ static void nexthop_probe_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
 
             if (resolved6 &&
                 (ctx->probe6.force_probe || ctx->probe6.last_l3_probe_tsc == 0 ||
-                 now_tsc - ctx->probe6.last_l3_probe_tsc >= ctx->tsc_hz * NAT64_NEXTHOP_L3_PROBE_SEC)) {
+                 tsc_elapsed_ge(now_tsc, ctx->probe6.last_l3_probe_tsc, ctx->tsc_hz * NAT64_NEXTHOP_L3_PROBE_SEC))) {
                 ctx->probe6.last_seq_sent = ctx->probe6.next_seq++;
                 emit_single(ctx, build_icmpv6_echo_request(ctx, &ctx->port_v6_addr, &ctx->probe6.target, &mac,
                                                            ctx->probe6.echo_id, ctx->probe6.last_seq_sent),
@@ -6908,7 +7104,7 @@ static void nexthop_probe_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
             }
 
             if (ctx->probe6.last_l3_success_tsc != 0 &&
-                now_tsc - ctx->probe6.last_l3_success_tsc > ctx->tsc_hz * NAT64_NEXTHOP_L3_STALE_SEC) {
+                tsc_elapsed_gt(now_tsc, ctx->probe6.last_l3_success_tsc, ctx->tsc_hz * NAT64_NEXTHOP_L3_STALE_SEC)) {
                 ctx->probe6.l3_up = false;
             }
         }
@@ -6961,7 +7157,8 @@ static void active_probe4_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
     if (resolved) {
         ctx->active_probe4.l2_up = true;
     } else if (ctx->active_probe4.last_l2_probe_tsc == 0 ||
-               now_tsc - ctx->active_probe4.last_l2_probe_tsc >= ctx->tsc_hz * NAT64_NEXTHOP_L2_PROBE_SEC) {
+               tsc_elapsed_ge(now_tsc, ctx->active_probe4.last_l2_probe_tsc,
+                              ctx->tsc_hz * NAT64_NEXTHOP_L2_PROBE_SEC)) {
         ctx->active_probe4.last_l2_probe_tsc = now_tsc;
         ctx->active_probe4.l2_probes_sent++;
         send_arp = true;
@@ -6970,7 +7167,8 @@ static void active_probe4_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
     if (resolved && ctx->active_probe4.mode == NAT64_PROBE4_PING &&
         ctx->active_probe4.sent < ctx->active_probe4.count &&
         (ctx->active_probe4.last_send_tsc == 0 ||
-         now_tsc - ctx->active_probe4.last_send_tsc >= ctx->tsc_hz * NAT64_PROBE4_SEND_INTERVAL_SEC)) {
+         tsc_elapsed_ge(now_tsc, ctx->active_probe4.last_send_tsc,
+                        ctx->tsc_hz * NAT64_PROBE4_SEND_INTERVAL_SEC))) {
         icmp_seq = ctx->active_probe4.next_seq_icmp++;
         ctx->active_probe4.sent++;
         ctx->active_probe4.last_send_tsc = now_tsc;
@@ -6981,7 +7179,8 @@ static void active_probe4_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
                !ctx->active_probe4.tcp_connected &&
                ctx->active_probe4.sent < ctx->active_probe4.count &&
                (ctx->active_probe4.last_send_tsc == 0 ||
-                now_tsc - ctx->active_probe4.last_send_tsc >= ctx->tsc_hz * NAT64_PROBE4_SEND_INTERVAL_SEC)) {
+                tsc_elapsed_ge(now_tsc, ctx->active_probe4.last_send_tsc,
+                               ctx->tsc_hz * NAT64_PROBE4_SEND_INTERVAL_SEC))) {
         ctx->active_probe4.sent++;
         ctx->active_probe4.last_send_tsc = now_tsc;
         send_syn = true;
@@ -6990,7 +7189,7 @@ static void active_probe4_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
     if (ctx->active_probe4.mode == NAT64_PROBE4_PING &&
         ctx->active_probe4.sent >= ctx->active_probe4.count &&
         ctx->active_probe4.last_send_tsc != 0 &&
-        now_tsc - ctx->active_probe4.last_send_tsc >= ctx->tsc_hz * NAT64_PROBE4_REPLY_WAIT_SEC) {
+        tsc_elapsed_ge(now_tsc, ctx->active_probe4.last_send_tsc, ctx->tsc_hz * NAT64_PROBE4_REPLY_WAIT_SEC)) {
         ctx->active_probe4.done = true;
         ctx->active_probe4.finished_unix = now_unix_sec();
         if (ctx->active_probe4.received == 0) {
@@ -7003,14 +7202,14 @@ static void active_probe4_tick(struct nat64_ctx *ctx, uint16_t queue_id, uint64_
                ctx->active_probe4.sent >= ctx->active_probe4.count &&
                !ctx->active_probe4.tcp_connected &&
                ctx->active_probe4.last_send_tsc != 0 &&
-               now_tsc - ctx->active_probe4.last_send_tsc >= ctx->tsc_hz * NAT64_PROBE4_REPLY_WAIT_SEC) {
+               tsc_elapsed_ge(now_tsc, ctx->active_probe4.last_send_tsc, ctx->tsc_hz * NAT64_PROBE4_REPLY_WAIT_SEC)) {
         ctx->active_probe4.done = true;
         ctx->active_probe4.finished_unix = now_unix_sec();
         snprintf(ctx->active_probe4.error, sizeof(ctx->active_probe4.error), "tcp timeout");
     } else if (ctx->active_probe4.mode == NAT64_PROBE4_HTTP &&
                ctx->active_probe4.http_request_sent &&
                ctx->active_probe4.last_reply_tsc != 0 &&
-               now_tsc - ctx->active_probe4.last_reply_tsc >= ctx->tsc_hz * NAT64_PROBE4_HTTP_WAIT_SEC) {
+               tsc_elapsed_ge(now_tsc, ctx->active_probe4.last_reply_tsc, ctx->tsc_hz * NAT64_PROBE4_HTTP_WAIT_SEC)) {
         ctx->active_probe4.done = true;
         ctx->active_probe4.finished_unix = now_unix_sec();
         if (ctx->active_probe4.http_bytes == 0) {
