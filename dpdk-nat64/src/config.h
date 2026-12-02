@@ -43,6 +43,7 @@ struct nat64_sys_config {
     uint16_t rx_desc;
     uint16_t tx_desc;
     uint32_t frag_entries;
+    uint16_t tcp_mss;
     char pcibus[NAT64_MAX_PCIDEVS][32];
     uint32_t pcibus_count;
 };

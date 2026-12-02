@@ -5165,8 +5165,12 @@ static uint16_t nat64_max_tcp_mss(const struct nat64_ctx *ctx)
     uint16_t v4_mtu = ctx->port_v4_mtu >= 576 ? ctx->port_v4_mtu : RTE_ETHER_MTU;
     uint16_t max_v6_mss = (uint16_t) (v6_mtu - sizeof(struct rte_ipv6_hdr) - sizeof(struct rte_tcp_hdr));
     uint16_t max_v4_mss = (uint16_t) (v4_mtu - sizeof(struct rte_ipv4_hdr) - sizeof(struct rte_tcp_hdr));
+    uint16_t auto_mss = max_v6_mss < max_v4_mss ? max_v6_mss : max_v4_mss;
 
-    return max_v6_mss < max_v4_mss ? max_v6_mss : max_v4_mss;
+    if (ctx->cfg != NULL && ctx->cfg->sys.tcp_mss != 0 && ctx->cfg->sys.tcp_mss < auto_mss) {
+        return ctx->cfg->sys.tcp_mss;
+    }
+    return auto_mss;
 }
 
 static void clamp_tcp_mss(void *l4, uint16_t l4_len, uint16_t max_mss)

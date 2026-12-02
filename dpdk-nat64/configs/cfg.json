@@ -3,6 +3,7 @@
     "checksum_offload": 1,
     "url_log_on": 1,
     "conn_log_on": 1,
+    "tcp_mss": 1360,
     "cpus": [
       4,
       5,

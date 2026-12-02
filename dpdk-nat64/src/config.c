@@ -677,6 +677,7 @@ static int parse_sys(const char *json, const jsmntok_t *tokens, int idx, struct 
     int rx_desc_idx = object_get(json, tokens, idx, "rx_desc");
     int tx_desc_idx = object_get(json, tokens, idx, "tx_desc");
     int frag_entries_idx = object_get(json, tokens, idx, "frag_entries");
+    int tcp_mss_idx = object_get(json, tokens, idx, "tcp_mss");
     int pcibus_idx = object_get(json, tokens, idx, "pcibus");
 
     if (checksum_idx >= 0 && token_to_bool(json, &tokens[checksum_idx], &sys->checksum_offload) < 0) {
@@ -707,6 +708,14 @@ static int parse_sys(const char *json, const jsmntok_t *tokens, int idx, struct 
     if (frag_entries_idx >= 0 &&
         (token_to_u32(json, &tokens[frag_entries_idx], &sys->frag_entries) < 0 || sys->frag_entries == 0)) {
         return -EINVAL;
+    }
+    if (tcp_mss_idx >= 0) {
+        uint32_t mss;
+
+        if (token_to_u32(json, &tokens[tcp_mss_idx], &mss) < 0 || (mss != 0 && (mss < 536 || mss > 8960))) {
+            return -EINVAL;
+        }
+        sys->tcp_mss = (uint16_t) mss;
     }
 
     if (cpus_idx >= 0) {

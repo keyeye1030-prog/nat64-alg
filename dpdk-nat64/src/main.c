@@ -536,6 +536,11 @@ int main(int argc, char **argv)
             NAT64_GIT_DESCRIBE, NAT64_GIT_COMMIT, NAT64_GIT_DIRTY, NAT64_BUILD_TIME);
     rte_log(RTE_LOG_INFO, RTE_LOGTYPE_USER1, "Built for DPDK runtime %s (supported series: 23.11.x)\n",
             rte_version());
+    fprintf(stderr,
+            "dpdk-nat64 version %s (commit=%s dirty=%s build_time=%s) port_mtu=(v6:%u,v4:%u) tcp_mss_cfg=%u\n",
+            NAT64_GIT_DESCRIBE, NAT64_GIT_COMMIT, NAT64_GIT_DIRTY, NAT64_BUILD_TIME,
+            ctx.port_v6_mtu, ctx.port_v4_mtu, cfg.sys.tcp_mss);
+    fflush(stderr);
     if (queue_count == 1) {
         ctx.worker_lcore_id[0] = rte_lcore_id();
         workers[rte_lcore_id()].ctx = &ctx;
